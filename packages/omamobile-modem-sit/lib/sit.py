@@ -25,9 +25,11 @@ from sit_names import NAMES
 # ACK. No SIM I/O (but the one ISIM file below), PIN, subscription, APDU or vendor NV requests.
 # GET_IMSI (0x0400, read-only, from 0.3.29) is sent once at start-up for the SIM's home
 # network code, to choose the carrier settings; its answer is never logged or kept.
-ALLOWED = {0x0000, 0x0102, 0x0108, 0x0200, 0x0400, 0x0600, 0x0601, 0x0602, 0x0603, 0x0613,
-           0x061a, 0x061b, 0x0625, 0x0700, 0x0701, 0x0702, 0x0703, 0x0704, 0x070a,
-           0x070b, 0x0710, 0x0711, 0x0800, 0x0801, 0x0748, 0x0749, 0x0750, 0x0902,
+# GET_SLOT_STATUS and SET_LOGICAL_TO_PHYSICAL_SLOT_MAPPING (0x024d, 0x0250) choose
+# the tray or the eUICC at start-up ([network] sim_slot); only card states are read.
+ALLOWED = {0x0000, 0x0102, 0x0108, 0x0200, 0x024d, 0x0250, 0x0400, 0x0600, 0x0601, 0x0602,
+           0x0603, 0x0613, 0x061a, 0x061b, 0x0625, 0x0700, 0x0701, 0x0702, 0x0703, 0x0704,
+           0x070a, 0x070b, 0x0710, 0x0711, 0x0800, 0x0801, 0x0748, 0x0749, 0x0750, 0x0902,
            0x091b, 0x0928, 0x0930, 0x0953, 0x0956, 0x0957, 0x0d07, 0x0d08, 0x0d1d,
            0x0d38, 0x0d39, 0x0d3a}
 SMS = {0x0d1b}                              # AIMS_SEND_SMS
@@ -100,10 +102,18 @@ class Sit:
         self.token = int.from_bytes(os.urandom(4), 'little') & 0x7fffffff
         self.buffer = bytearray()
         self.indications = deque()
+        # Request idents whose successful replies are not logged for now
+        # (bringup.quiet_replies: start-up's once-a-second SIM poll).
+        self.quiet = set()
 
     def close(self):
         os.close(self.fd)
         os.close(self.lock)
+
+    def has_packet(self):
+        """A whole packet is already in the buffer (read_packet returns it
+        without reading the fd)."""
+        return len(self.buffer) >= 6 and len(self.buffer) >= struct.unpack_from('<H', self.buffer, 4)[0]
 
     def read_packet(self, timeout):
         deadline = time.monotonic() + timeout
@@ -132,7 +142,9 @@ class Sit:
             if len(self.buffer) > 65536:
                 raise RuntimeError('SIT receive limit exceeded')
 
-    def request(self, ident, payload=b'', timeout=8, *, manifest_reply=False):
+    def request(self, ident, payload=b'', timeout=8, *, manifest_reply=False, quiet=False):
+        """quiet: no log line for a successful reply (a poll repeated for
+        hours, such as the wait for a SIM); an error is still raised."""
         check(ident, sms=getattr(self, 'allow_sms', False),
               calls=getattr(self, 'allow_calls', False),
               manifest=manifest_reply and getattr(self, 'allow_manifest', False),
@@ -161,7 +173,8 @@ class Sit:
                     raise RuntimeError('unprocessed indication limit exceeded')
                 self.indications.append(packet)
             elif message == ident and struct.unpack_from('<I', packet, 6)[0] == self.token:
-                print(f'SIT {name(ident)}: error={packet[10]} length={length}', flush=True)
+                if not (quiet or ident in getattr(self, 'quiet', ())) or packet[10]:
+                    print(f'SIT {name(ident)}: error={packet[10]} length={length}', flush=True)
                 if packet[10]:
                     raise ModemError(packet[10], packet[12:])
                 return packet[12:]

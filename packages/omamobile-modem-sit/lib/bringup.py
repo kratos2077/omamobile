@@ -3,7 +3,10 @@
 owner. This order registered on LTE with IMS voice and SMS on this phone:
 
   1. wait for the USIM application to be READY (type 2, state 5); a PIN,
-     PUK or network lock ends start-up at once (no PIN entry here);
+     PUK or network lock ends start-up at once (no PIN entry here). No card
+     at all by sim_timeout (or a card with no application) raises NoSim:
+     the service then keeps running and waits for a SIM in its own loop,
+     and runs this start-up once the USIM is READY (service.py);
   2. the carrier's settings: [network] apn, attach_apn, ims_apn, ims_first
      and internet_cid when typed, else the SIM's own (GET_IMSI's home
      network code looked up in the carrier overrides and database,
@@ -42,6 +45,9 @@ step up to the internet bearer ends start-up; the service exits and the
 modem stays up for diagnosis. An IMS step that fails leaves the service
 running with data only, unless [network] ims_required = yes.
 """
+import contextlib
+import fcntl
+import os
 import time
 
 from at import radio, radio_state
@@ -49,6 +55,7 @@ import carrier_apn
 from data_call import APN_TYPES, activate, attach_bearer, configured_profiles, entries, initial_attach
 from data_call import owned_ids, provision_profiles, record_modem_owned, summary
 import data_call
+import paths
 from data_call import paths as bearer_paths
 from ims import register, start_stack
 from isim import bearer_dns, ipv6_pcscf, resolve_on_bearer, resolve_system
@@ -105,6 +112,113 @@ def sim_ready(payload):
         for i in range(3, 3 + payload[2] * 63, 63))
 
 
+# GET_SLOT_STATUS (stock fillSlotStatusDataFromModemData, port layout): a
+# count, then 105-byte records, one per physical slot: card state (0 absent,
+# 1 present, 2 error), ATR length and 33 ATR bytes, EID length (0 for a plain
+# tray) and 16 EID bytes, a port count, then 13-byte ports: ICCID length and
+# 10 ICCID bytes, the logical slot (0xff unmapped), port active. Only the
+# card state, the two lengths and the port's logical slot are read here:
+# the ATR, EID and ICCID bytes are never kept or logged.
+SLOT_RECORD = 105
+PORT = 0x35
+SLOT_MODES = ('modem', 'auto', 'tray', 'esim')
+SLOT_RECHECK = 10
+# A Pixel 10a's modem took more than 30 s to answer a mapping it had applied.
+SLOT_TIMEOUT = 30
+
+
+def slot_status(payload):
+    """[(physical slot, card state, is eUICC, profile on port 0, logical slot of port 0)]."""
+    if not payload or not 1 <= payload[0] <= 4 or len(payload) < 1 + payload[0] * SLOT_RECORD:
+        raise ValueError('Unexpected slot status layout')
+    slots = []
+    for index in range(payload[0]):
+        record = payload[1 + index * SLOT_RECORD:1 + (index + 1) * SLOT_RECORD]
+        has_port = record[PORT - 1] >= 1
+        slots.append((index, record[0], record[0x23] > 0,
+                      has_port and record[PORT] > 0, record[PORT + 11] if has_port else 0xff))
+    return slots
+
+
+def slot_target(slots, mode):
+    """The physical slot the SIM stack should use, or None to leave it.
+    tray: the first slot without an EID; esim: the first eUICC. auto: the
+    tray when it holds a card, else an eUICC with an enabled profile, else
+    nothing (a single-slot phone, or nothing to use)."""
+    tray = next((s for s in slots if not s[2]), None)
+    euicc = next((s for s in slots if s[2]), None)
+    if mode == 'tray':
+        return tray
+    if mode == 'esim':
+        return euicc
+    if tray and tray[1] == 1:
+        return tray
+    if euicc and euicc[1] == 1 and euicc[3]:
+        return euicc
+    return None
+
+
+def lock_esim_stack():
+    """omamobile-esim's lock on the eSIM's stack, taken without waiting: a
+    file descriptor, or None while a download or another profile change holds
+    it. The caller closes it."""
+    os.makedirs(paths.RUN, mode=0o700, exist_ok=True)
+    fd = os.open(paths.RUN / 'ipc1.lock', os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return None
+    return fd
+
+
+def choose_slot(client, net):
+    """[network] sim_slot: map logical slot 0 (this service's SIM stack) to
+    the tray or the eUICC before the SIM wait, with stock's one-entry
+    SET_LOGICAL_TO_PHYSICAL_SLOT_MAPPING (count, then physical slot and port
+    pairs, four of them). modem, the default, sends nothing at all. A modem
+    without slot status keeps its mapping. Returns False when a mapping got
+    no answer, so it is never sent twice; else True."""
+    mode = net.get('sim_slot', 'modem').strip().lower()
+    if mode not in SLOT_MODES:
+        print(f"sim_slot = {mode!r} isn't one of {', '.join(SLOT_MODES)}; "
+              "keeping the modem's mapping", flush=True)
+        return True
+    if mode == 'modem':
+        return True
+    try:
+        slots = slot_status(client.request(0x024d))
+    except (ModemError, TimeoutError, ValueError) as error:
+        print(f'SIM slots: no slot status ({error}); keeping the modem\'s mapping', flush=True)
+        return True
+    print('SIM slots (physical, card state, eUICC, profile, logical):', slots, flush=True)
+    target = slot_target(slots, mode)
+    if target is None:
+        print(f'SIM slots: {mode}: nothing to switch to; keeping the modem\'s mapping', flush=True)
+        return True
+    name = 'eUICC' if target[2] else 'tray'
+    if target[4] == 0:
+        print(f'SIM slots: the {name} (physical {target[0]}) is already this stack\'s SIM', flush=True)
+        return True
+    lock = lock_esim_stack()
+    if lock is None:
+        print('SIM slots: omamobile-esim is using the eSIM; keeping the modem\'s mapping', flush=True)
+        return True
+    try:
+        client.request(0x0250, bytes([1, target[0], 0]) + bytes(6), timeout=SLOT_TIMEOUT)
+    except ModemError as error:
+        print(f'SIM slots: switching to the {name} (physical {target[0]}) refused ({error})', flush=True)
+        return True
+    except TimeoutError:
+        print(f'SIM slots: no answer within {SLOT_TIMEOUT} s to switching to the {name} '
+              f'(physical {target[0]}); it may still have happened', flush=True)
+        return False
+    finally:
+        os.close(lock)
+    print(f'SIM slots: this stack now uses the {name} (physical {target[0]})', flush=True)
+    return True
+
+
 # AOSP RIL_AppState values that need the user (the RIL has no PIN entry):
 # PIN, PUK and subscription personalisation (a network lock).
 LOCKS = {2: 'PIN', 3: 'PUK', 4: 'network'}
@@ -116,6 +230,28 @@ LOCK_ADVICE = {
 # A lock must hold this long before start-up gives up (a card that is still
 # initialising may report a transient state).
 LOCK_GRACE = 10
+
+
+class NoSim(TimeoutError):
+    """No card (or a card with no application) by sim_timeout: nothing to
+    register with yet, which is no fault. A TimeoutError still, for callers
+    that only know that one."""
+
+
+@contextlib.contextmanager
+def quiet_replies(client, ident):
+    """No "SIT <name>: error=0" line for each successful ident reply while
+    inside (a once-a-second poll for sim_timeout); an error is still logged
+    and raised. A client without Sit's quiet set is left as it is."""
+    quiet = getattr(client, 'quiet', None)
+    if not isinstance(quiet, set):
+        yield
+        return
+    quiet.add(ident)
+    try:
+        yield
+    finally:
+        quiet.discard(ident)
 
 
 def sim_lock(payload):
@@ -354,14 +490,25 @@ def start(service, settings, stopped=lambda: False):
     locked = None
     last = b''
     sim_already_ready = False
+    slot_check = None
 
     def usim_ready():
-        nonlocal previous, locked, last, sim_already_ready
+        nonlocal previous, locked, last, sim_already_ready, slot_check
         payload = client.request(0x0200)
         ready = sim_ready(payload)
         last = payload
         if previous is None and ready:
             sim_already_ready = True
+        # Still no card SLOT_RECHECK s into the wait: the slot status read
+        # before it may have been stale (a mapping still settling), or the
+        # eUICC was slow to come up. Choose once more, but never after a
+        # mapping the modem didn't answer: it may still have happened.
+        if payload[:1] == b'\0' and slot_again and slot_check != 'done':
+            if slot_check is None:
+                slot_check = time.monotonic()
+            elif time.monotonic() - slot_check >= SLOT_RECHECK:
+                slot_check = 'done'
+                choose_slot(client, net)
         # Card state and application type/state only: never AIDs or labels.
         state = (payload[0], tuple((payload[i], payload[i + 1])
                  for i in range(3, 3 + payload[2] * 63, 63)))
@@ -379,14 +526,21 @@ def start(service, settings, stopped=lambda: False):
             raise RuntimeError('SIM not usable: ' + LOCK_ADVICE[lock])
         return ready
     service.stage('sim')
+    slot_again = choose_slot(client, net)
     print('Startup: waiting for physical USIM ready', flush=True)
     timeout = net.getint('sim_timeout', 120)
     try:
-        wait_for(service, usim_ready, timeout, stopped)
+        with quiet_replies(client, 0x0200):
+            wait_for(service, usim_ready, timeout, stopped)
     except TimeoutError:
         card = {None: 'no answer', 0: 'no SIM card detected', 1: 'card present, USIM not ready',
                 2: 'card error'}.get(previous[0] if previous else None, 'unknown card state')
-        raise TimeoutError(f'No ready USIM within {timeout} s ({card})') from None
+        message = f'No ready USIM within {timeout} s ({card})'
+        # previous: (card state, ((type, state), ...)). An empty tray, or an
+        # eUICC with no profile enabled: wait for one (the caller decides).
+        if previous and (previous[0] == 0 or (previous[0] == 1 and not previous[1])):
+            raise NoSim(message) from None
+        raise TimeoutError(message) from None
     chosen = choose_apn(client, net, last)
     apn, ims_apn = chosen['apn'], chosen['ims_apn']
     # The APN the modem registers with: the carrier's attach APN when it has
