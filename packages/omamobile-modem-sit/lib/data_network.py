@@ -207,6 +207,16 @@ def registration(state=None):
     return (status.get('modem') or {}).get('registration')
 
 
+def waiting_for_sim(state=None):
+    """sitd is up without a SIM (no bearer can come until one is ready; sitd
+    starts this service again after its start-up then)."""
+    try:
+        status = json.loads(Path(state or paths.RUN / 'state.json').read_text())
+    except (OSError, ValueError):
+        return False
+    return isinstance(status, dict) and (status.get('modem') or {}).get('waiting_for_sim') is True
+
+
 def candidates(cid):
     """rmnet<CID - 1> (stock's name for the bearer) first, then the others."""
     first = cid - 1
@@ -510,6 +520,12 @@ def main():
     if switched_off():
         print('Mobile data is switched off; nothing to set up', flush=True)
         return
+    if waiting_for_sim():
+        # A clean exit, not 60 s and a restart every 70 s for as long as
+        # there is no SIM. The mark tells sitd to start this again then.
+        (paths.RUN / 'data-waiting').touch()
+        print('No SIM yet; nothing to set up (omamobile-sitd starts this once the SIM is ready)', flush=True)
+        return
     set_status('connecting')
     wait_for_bearer(60)
     data = RESPONSE.read_bytes()
@@ -537,7 +553,7 @@ def main():
         seen = counters(json.loads(run('ip', '-j', '-s', 'link', 'show', 'dev', dev)))
         check_at = time.monotonic() + 30
         hold = SleepHold()
-        taken = False   # the route went with the home network; it returns with it
+        taken = False   # the route went with the home network; it returns with it, or with data roaming
 
         def watch():
             nonlocal last, seen, check_at, taken
@@ -560,7 +576,7 @@ def main():
                 taken = False
                 if not routed:
                     run('ip', 'route', 'add', 'default', 'dev', dev, 'src', address, 'metric', '700')
-                    print('On the home network again; the cellular default route is back', flush=True)
+                    print('Data is allowed again; the cellular default route is back', flush=True)
                     routed = True
             # With Wi-Fi up but rated limited, the carrier's DNS would keep
             # NetworkManager's own check failing and Wi-Fi penalised.
